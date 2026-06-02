@@ -20,6 +20,28 @@ ORDER BY OrderDate ASC, OrderID ASC
 LIMIT ?
 `;
 
+const ORDER_CHUNK_QUERY_INITIAL = `
+SELECT OrderID, OrderDate
+FROM mf_user.Orders
+WHERE OrderDate >= ?
+  AND OrderDate <= ?
+ORDER BY OrderDate ASC, OrderID ASC
+LIMIT ?
+`;
+
+const ORDER_CHUNK_QUERY_AFTER_CURSOR = `
+SELECT OrderID, OrderDate
+FROM mf_user.Orders
+WHERE OrderDate >= ?
+  AND OrderDate <= ?
+  AND (
+    OrderDate > ?
+    OR (OrderDate = ? AND OrderID > ?)
+  )
+ORDER BY OrderDate ASC, OrderID ASC
+LIMIT ?
+`;
+
 function connectSsh() {
   const sshHost = process.env.SSH_HOST;
   const sshUser = process.env.SSH_USER;
@@ -138,6 +160,32 @@ export async function fetchOrdersFromDb(pool, { from, to, limit }) {
   }
 
   const [rows] = await pool.query(ORDER_QUERY_LIMIT, [from, to, limit]);
+  return rows;
+}
+
+export async function fetchOrdersChunk(
+  pool,
+  {
+    from,
+    to,
+    chunkSize,
+    lastOrderDate = null,
+    lastOrderId = null,
+  },
+) {
+  if (!lastOrderDate || lastOrderId === null || lastOrderId === undefined) {
+    const [rows] = await pool.query(ORDER_CHUNK_QUERY_INITIAL, [from, to, chunkSize]);
+    return rows;
+  }
+
+  const [rows] = await pool.query(ORDER_CHUNK_QUERY_AFTER_CURSOR, [
+    from,
+    to,
+    lastOrderDate,
+    lastOrderDate,
+    lastOrderId,
+    chunkSize,
+  ]);
   return rows;
 }
 

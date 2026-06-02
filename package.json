@@ -6,6 +6,7 @@
   "main": "src/check-orders.js",
   "scripts": {
     "check": "node src/check-orders.js",
+    "check:fresh": "node src/check-orders.js --fresh",
     "test:db": "node src/test-db.js"
   },
   "engines": {

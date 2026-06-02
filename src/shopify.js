@@ -12,6 +12,7 @@ query FindOrdersByName($query: String!, $first: Int!) {
 
 const DEFAULT_BATCH_SIZE = 50;
 const DEFAULT_CONCURRENCY = 4;
+const DEFAULT_CHECKPOINT_EVERY = 5;
 
 function getShopifyConfig() {
   const shop = process.env.SHOPIFY_SHOP;
@@ -42,27 +43,16 @@ function chunk(items, size) {
   return batches;
 }
 
-function getNamePrefix(prefix) {
-  return prefix ?? process.env.SHOPIFY_ORDER_NAME_PREFIX ?? '#';
+function buildShopifyOrderSearchQuery(orderId) {
+  return `name:'${orderId}'`;
 }
 
-function buildShopifyOrderSearchQuery(orderId, { prefix, suffix = '' } = {}) {
-  const namePrefix = getNamePrefix(prefix);
-  return `name:'${namePrefix}${orderId}${suffix}'`;
+function buildBatchSearchQuery(orderIds) {
+  return orderIds.map((orderId) => buildShopifyOrderSearchQuery(orderId)).join(' OR ');
 }
 
-function buildBatchSearchQuery(orderIds, { prefix, suffix = '' } = {}) {
-  return orderIds
-    .map((orderId) => buildShopifyOrderSearchQuery(orderId, { prefix, suffix }))
-    .join(' OR ');
-}
-
-function shopifyNameToOrderId(name, namePrefix) {
-  if (name.startsWith(namePrefix)) {
-    return name.slice(namePrefix.length);
-  }
-
-  return name.replace(/^#/, '');
+function shopifyNameToOrderId(name) {
+  return String(name);
 }
 
 async function shopifyGraphql(query, variables) {
@@ -102,8 +92,8 @@ async function throttleIfNeeded(payload) {
   }
 }
 
-async function findShopifyOrdersBatch(orderIds, { namePrefix, nameSuffix = '' } = {}) {
-  const query = buildBatchSearchQuery(orderIds, { prefix: namePrefix, suffix: nameSuffix });
+async function findShopifyOrdersBatch(orderIds) {
+  const query = buildBatchSearchQuery(orderIds);
   const payload = await shopifyGraphql(SHOPIFY_ORDERS_BATCH_QUERY, {
     query,
     first: orderIds.length,
@@ -129,48 +119,66 @@ async function runPool(items, concurrency, worker) {
 }
 
 export async function checkOrdersInShopify(orders, options = {}) {
-  const namePrefix = getNamePrefix(options.namePrefix);
-  const nameSuffix = options.nameSuffix ?? process.env.SHOPIFY_ORDER_NAME_SUFFIX ?? '';
   const batchSize = Number(options.batchSize ?? process.env.SHOPIFY_BATCH_SIZE ?? DEFAULT_BATCH_SIZE);
   const concurrency = Number(options.concurrency ?? process.env.SHOPIFY_CONCURRENCY ?? DEFAULT_CONCURRENCY);
+  const checkpointEvery = Number(
+    options.checkpointEvery ?? process.env.CHECKPOINT_EVERY_BATCHES ?? DEFAULT_CHECKPOINT_EVERY,
+  );
   const batches = chunk(orders, batchSize);
-  const found = [];
   const missing = [];
   const errors = [];
+  let batchesCompleted = 0;
+
+  const onBatchComplete = options.onBatchComplete;
 
   console.log(
     `Checking ${orders.length} orders: ${batches.length} API call(s), ${batchSize} IDs/call, concurrency ${concurrency}.`,
   );
 
   await runPool(batches, concurrency, async (batch, batchIndex) => {
+    const batchFoundIds = [];
+    const batchMissingIds = [];
+    const batchOrderIds = batch.map((order) => String(order.orderId));
+    let batchSucceeded = false;
+
     try {
-      const shopifyOrders = await findShopifyOrdersBatch(
-        batch.map((order) => order.orderId),
-        { namePrefix, nameSuffix },
-      );
+      const shopifyOrders = await findShopifyOrdersBatch(batch.map((order) => order.orderId));
 
       const foundOrderIds = new Set(
-        shopifyOrders.map((shopifyOrder) => shopifyNameToOrderId(shopifyOrder.name, namePrefix)),
+        shopifyOrders.map((shopifyOrder) => shopifyNameToOrderId(shopifyOrder.name)),
       );
 
       for (const order of batch) {
         const orderIdKey = String(order.orderId);
 
         if (foundOrderIds.has(orderIdKey)) {
-          found.push({
-            dbOrder: order,
-            shopifyOrder: shopifyOrders.find(
-              (item) => shopifyNameToOrderId(item.name, namePrefix) === orderIdKey,
-            ),
-          });
+          // order exists in Shopify; no output needed
         } else {
+          batchMissingIds.push(orderIdKey);
           missing.push({ dbOrder: order });
         }
       }
+
+      batchSucceeded = true;
     } catch (error) {
       for (const order of batch) {
         errors.push({ dbOrder: order, error: error.message });
       }
+      console.error(`  Batch ${batchIndex + 1} failed: ${error.message}`);
+    }
+
+    if (options.outputLog) {
+      await options.outputLog.missingLog.append(batchMissingIds);
+    }
+
+    if (batchSucceeded && onBatchComplete) {
+      await onBatchComplete({
+        processedOrderIds: batchOrderIds,
+        foundCount: batchFoundIds.length,
+        missingCount: batchMissingIds.length,
+        batchesCompleted: ++batchesCompleted,
+        checkpointEvery,
+      });
     }
 
     if ((batchIndex + 1) % 10 === 0 || batchIndex === batches.length - 1) {
@@ -178,5 +186,5 @@ export async function checkOrdersInShopify(orders, options = {}) {
     }
   });
 
-  return { found, missing, errors };
+  return { foundCount: orders.length - missing.length - errors.length, missing, errors };
 }

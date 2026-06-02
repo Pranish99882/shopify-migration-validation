@@ -1,7 +1,14 @@
 import 'dotenv/config';
-import { writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { createDbPool, fetchOrdersFromDb, mapOrders } from './db.js';
+import { createDbPool, fetchOrdersChunk, mapOrders } from './db.js';
+import {
+  getRunOutputPaths,
+  initCheckpoint,
+  markRunCompleted,
+  resolveRunState,
+  saveCheckpoint,
+} from './checkpoint.js';
+import { openOutputLogs } from './order-id-log.js';
 import { checkOrdersInShopify } from './shopify.js';
 
 function requireEnv(name) {
@@ -12,103 +19,174 @@ function requireEnv(name) {
   return value;
 }
 
-function writeOrderIdCsv(filePath, orderIds) {
-  const lines = ['OrderID', ...orderIds.map(String)];
-  writeFileSync(filePath, `${lines.join('\n')}\n`);
+function formatDuration(ms) {
+  const totalSeconds = Math.floor(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return `${hours}h ${minutes}m ${seconds}s`;
 }
 
-function printSummary({ orders, result, outputDir }) {
-  const { found, missing, errors } = result;
-  const missingOrderIds = missing.map((item) => item.dbOrder.orderId);
-  const foundOrderIds = found.map((item) => item.dbOrder.orderId);
+function printSummary({ checkpoint, runTotals, output, timing }) {
+  const { found, missing, errors } = runTotals;
 
   console.log('\n=== Order availability check ===');
-  console.log(`DB orders checked: ${orders.length}`);
-  console.log(`Found in Shopify:    ${found.length}`);
-  console.log(`Missing in Shopify:  ${missing.length}`);
-  console.log(`Errors:              ${errors.length}`);
+  console.log(`Processed (all runs): ${checkpoint.processedCount}`);
+  console.log(`Missing (all runs):   ${checkpoint.missingCount}`);
+  console.log(`Errors (all runs):    ${checkpoint.errorCount}`);
+  console.log(`Started at:           ${timing.startedAt}`);
+  console.log(`Ended at:             ${timing.endedAt}`);
+  console.log(`Duration (this run):  ${formatDuration(timing.thisRunDurationMs)}`);
+  console.log(`Duration (all runs):  ${formatDuration(timing.accumulatedDurationMs)}`);
+  console.log(`Checked this run:     ${found + missing + errors}`);
+  console.log(`Found in Shopify:    ${found}`);
+  console.log(`Missing in Shopify:  ${missing}`);
+  console.log(`Errors:              ${errors}`);
 
-  if (missing.length) {
+  if (missing > 0) {
     console.log('\nMissing order IDs (sample):');
-    for (const orderId of missingOrderIds.slice(0, 20)) {
-      console.log(`  - ${orderId}`);
-    }
-    if (missing.length > 20) {
-      console.log(`  ... and ${missing.length - 20} more (see CSV)`);
-    }
+    console.log('  See text file for full list.');
   }
 
-  if (errors.length) {
+  if (errors > 0) {
     console.log('\nErrors (sample):');
-    for (const item of errors.slice(0, 10)) {
-      console.log(`  - OrderID ${item.dbOrder.orderId}: ${item.error}`);
-    }
-    if (errors.length > 10) {
-      console.log(`  ... and ${errors.length - 10} more`);
-    }
+    console.log('  See terminal logs for per-batch errors.');
   }
 
-  mkdirSync(outputDir, { recursive: true });
-  const timestamp = Date.now();
-  const missingCsvPath = join(outputDir, `missing-orders-${timestamp}.csv`);
-  const foundCsvPath = join(outputDir, `found-orders-${timestamp}.csv`);
-
-  writeOrderIdCsv(missingCsvPath, missingOrderIds);
-  writeOrderIdCsv(foundCsvPath, foundOrderIds);
-
-  console.log(`\nMissing orders CSV: ${missingCsvPath}`);
-  console.log(`Found orders CSV:   ${foundCsvPath}`);
+  console.log(`\nMissing orders file: ${output.missingPath}`);
 }
 
-async function loadOrdersFromDb() {
-  const from = process.env.ORDER_DATE_FROM || '2013-01-01 00:00:00';
-  const to = process.env.ORDER_DATE_TO || '2013-01-31 23:59:59';
-  const limit = Number(process.env.ORDER_LIMIT || 0);
+function setupShutdownHandler(checkpoint, syncCheckpoint) {
+  const shutdown = async (signal) => {
+    console.log(`\n${signal} received — saving checkpoint...`);
+    try {
+      checkpoint.status = 'in_progress';
+      await syncCheckpoint({ finalize: true });
+      console.log('Checkpoint saved. Run `npm run check` again to resume.');
+    } catch (error) {
+      console.error('Failed to save checkpoint:', error.message);
+    }
+    process.exit(signal === 'SIGINT' ? 130 : 1);
+  };
 
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+async function main() {
+  const fresh = process.argv.includes('--fresh');
+  const { config, checkpoint: existingCheckpoint } = await resolveRunState({ fresh });
+
+  let checkpoint = existingCheckpoint;
+  const runStartedAtMs = Date.now();
+  const runStartedAtIso = new Date(runStartedAtMs).toISOString();
+  const baseAccumulatedDurationMs = checkpoint?.accumulatedDurationMs ?? 0;
+  let runFinalized = false;
+  let runFound = 0;
+  let runMissing = 0;
+  let runErrors = 0;
+
+  if (!checkpoint) {
+    checkpoint = await initCheckpoint({ config });
+    console.log('Started new run (checkpoint created).');
+  } else if (checkpoint.status === 'completed') {
+    console.log('Previous run already completed. Use --fresh to start over.');
+    return;
+  } else {
+    console.log(`Resuming run started at ${checkpoint.startedAt}`);
+  }
+
+  requireEnv('SHOPIFY_ACCESS_TOKEN');
+  requireEnv('SHOPIFY_SHOP');
   requireEnv('DB_HOST');
   requireEnv('DB_USER');
   requireEnv('DB_PASSWORD');
   requireEnv('DB_NAME');
 
-  const { pool, close } = await createDbPool();
+  const output = await openOutputLogs({
+    ...getRunOutputPaths(checkpoint),
+    truncate: checkpoint.processedCount === 0,
+  });
 
+  console.log(`Appending missing results to:\n  ${output.missingPath}`);
+  console.log(`Run started at: ${runStartedAtIso}`);
+
+  const syncCheckpoint = async ({ finalize = false } = {}) => {
+    await output.missingLog.flush();
+    checkpoint.lastRunStartedAt = runStartedAtIso;
+    checkpoint.lastRunDurationMs = Date.now() - runStartedAtMs;
+    if (finalize && !runFinalized) {
+      checkpoint.lastRunEndedAt = new Date().toISOString();
+      checkpoint.accumulatedDurationMs = baseAccumulatedDurationMs + checkpoint.lastRunDurationMs;
+      runFinalized = true;
+    }
+    await saveCheckpoint(checkpoint);
+  };
+
+  setupShutdownHandler(checkpoint, syncCheckpoint);
+
+  console.log('Checking Shopify availability...');
+  const chunkSize = Number(process.env.DB_CHUNK_SIZE || config.dbChunkSize || 5000);
+  const from = process.env.ORDER_DATE_FROM;
+  const to = process.env.ORDER_DATE_TO;
+
+  const { pool, close } = await createDbPool();
   try {
-    console.log(
-      limit
-        ? `Fetching up to ${limit} orders from ${from} to ${to}...`
-        : `Fetching all orders from ${from} to ${to}...`,
-    );
-    const rows = await fetchOrdersFromDb(pool, { from, to, limit });
-    const orders = mapOrders(rows);
-    console.log(`Loaded ${orders.length} orders.`);
-    return orders;
+    while (true) {
+      const rows = await fetchOrdersChunk(pool, {
+        from,
+        to,
+        chunkSize,
+        lastOrderDate: checkpoint.cursor.lastOrderDate,
+        lastOrderId: checkpoint.cursor.lastOrderId,
+      });
+
+      if (!rows.length) {
+        break;
+      }
+
+      const orders = mapOrders(rows);
+      const result = await checkOrdersInShopify(orders, {
+        outputLog: {
+          missingLog: output.missingLog,
+        },
+      });
+
+      runFound += result.foundCount;
+      runMissing += result.missing.length;
+      runErrors += result.errors.length;
+
+      checkpoint.processedCount += orders.length;
+      checkpoint.missingCount += result.missing.length;
+      checkpoint.errorCount += result.errors.length;
+      checkpoint.cursor.lastOrderDate = orders[orders.length - 1].orderDate;
+      checkpoint.cursor.lastOrderId = orders[orders.length - 1].orderId;
+
+      await syncCheckpoint();
+      console.log(`Chunk processed: ${orders.length} rows | total processed: ${checkpoint.processedCount}`);
+    }
   } finally {
     await close();
   }
+
+  await syncCheckpoint({ finalize: true });
+  await markRunCompleted(checkpoint);
+  console.log('Run completed. Checkpoint marked complete.');
+
+  printSummary({
+    checkpoint,
+    runTotals: { found: runFound, missing: runMissing, errors: runErrors },
+    output,
+    timing: {
+      startedAt: runStartedAtIso,
+      endedAt: checkpoint.lastRunEndedAt ?? new Date().toISOString(),
+      thisRunDurationMs: checkpoint.lastRunDurationMs,
+      accumulatedDurationMs: checkpoint.accumulatedDurationMs,
+    },
+  });
 }
 
-async function main() {
-  let orders;
-
-  try {
-    orders = await loadOrdersFromDb();
-  } catch (error) {
-    if (error.code === 'ENOTFOUND') {
-      console.error(`Cannot resolve DB host "${process.env.DB_HOST}".`);
-      console.error('If Workbench uses "Standard TCP/IP over SSH", add SSH_* settings to .env.');
-    }
-    throw error;
-  }
-
-  requireEnv('SHOPIFY_ACCESS_TOKEN');
-  requireEnv('SHOPIFY_SHOP');
-
-  console.log('Checking Shopify availability...');
-  const result = await checkOrdersInShopify(orders);
-  printSummary({ orders, result, outputDir: join(process.cwd(), 'output') });
-}
-
-main().catch((error) => {
+main().catch(async (error) => {
   console.error(error.message);
   process.exit(1);
 });
