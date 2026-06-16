@@ -3,42 +3,58 @@ import { readFileSync } from 'node:fs';
 import { Client as SshClient } from 'ssh2';
 import mysql from 'mysql2/promise';
 
+
+const COMPLETE_ORDER_STATUS = 'Complete';
+
+const EXCLUDE_ACTIVE_RENEWAL_FILTER = `
+  AND NOT EXISTS (
+    SELECT 1
+    FROM mf_user.Renewal r
+    WHERE r.OriginOrderID = o.OrderID
+      AND r.ExpiryDate >= '20220403'
+      AND r.Status = 'active'
+  )`;
+
 const ORDER_QUERY_ALL = `
-SELECT OrderID, OrderDate
-FROM mf_user.Orders
-WHERE OrderDate >= ?
-  AND OrderDate <= ?
-ORDER BY OrderDate ASC, OrderID ASC
+SELECT o.OrderID, o.OrderDate
+FROM mf_user.Orders o
+WHERE o.OrderDate >= ?
+  AND o.OrderDate <= ?
+  AND o.OrderStatus = ?${EXCLUDE_ACTIVE_RENEWAL_FILTER}
+ORDER BY o.OrderDate ASC, o.OrderID ASC
 `;
 
 const ORDER_QUERY_LIMIT = `
-SELECT OrderID, OrderDate
-FROM mf_user.Orders
-WHERE OrderDate >= ?
-  AND OrderDate <= ?
-ORDER BY OrderDate ASC, OrderID ASC
+SELECT o.OrderID, o.OrderDate
+FROM mf_user.Orders o
+WHERE o.OrderDate >= ?
+  AND o.OrderDate <= ?
+  AND o.OrderStatus = ?${EXCLUDE_ACTIVE_RENEWAL_FILTER}
+ORDER BY o.OrderDate ASC, o.OrderID ASC
 LIMIT ?
 `;
 
 const ORDER_CHUNK_QUERY_INITIAL = `
-SELECT OrderID, OrderDate
-FROM mf_user.Orders
-WHERE OrderDate >= ?
-  AND OrderDate <= ?
-ORDER BY OrderDate ASC, OrderID ASC
+SELECT o.OrderID, o.OrderDate
+FROM mf_user.Orders o
+WHERE o.OrderDate >= ?
+  AND o.OrderDate <= ?
+  AND o.OrderStatus = ?${EXCLUDE_ACTIVE_RENEWAL_FILTER}
+ORDER BY o.OrderDate ASC, o.OrderID ASC
 LIMIT ?
 `;
 
 const ORDER_CHUNK_QUERY_AFTER_CURSOR = `
-SELECT OrderID, OrderDate
-FROM mf_user.Orders
-WHERE OrderDate >= ?
-  AND OrderDate <= ?
+SELECT o.OrderID, o.OrderDate
+FROM mf_user.Orders o
+WHERE o.OrderDate >= ?
+  AND o.OrderDate <= ?
+  AND o.OrderStatus = ?${EXCLUDE_ACTIVE_RENEWAL_FILTER}
   AND (
-    OrderDate > ?
-    OR (OrderDate = ? AND OrderID > ?)
+    o.OrderDate > ?
+    OR (o.OrderDate = ? AND o.OrderID > ?)
   )
-ORDER BY OrderDate ASC, OrderID ASC
+ORDER BY o.OrderDate ASC, o.OrderID ASC
 LIMIT ?
 `;
 
@@ -155,11 +171,11 @@ export async function createDbPool(options = {}) {
 
 export async function fetchOrdersFromDb(pool, { from, to, limit }) {
   if (!limit) {
-    const [rows] = await pool.query(ORDER_QUERY_ALL, [from, to]);
+    const [rows] = await pool.query(ORDER_QUERY_ALL, [from, to, COMPLETE_ORDER_STATUS]);
     return rows;
   }
 
-  const [rows] = await pool.query(ORDER_QUERY_LIMIT, [from, to, limit]);
+  const [rows] = await pool.query(ORDER_QUERY_LIMIT, [from, to, COMPLETE_ORDER_STATUS, limit]);
   return rows;
 }
 
@@ -174,13 +190,14 @@ export async function fetchOrdersChunk(
   },
 ) {
   if (!lastOrderDate || lastOrderId === null || lastOrderId === undefined) {
-    const [rows] = await pool.query(ORDER_CHUNK_QUERY_INITIAL, [from, to, chunkSize]);
+    const [rows] = await pool.query(ORDER_CHUNK_QUERY_INITIAL, [from, to, COMPLETE_ORDER_STATUS, chunkSize]);
     return rows;
   }
 
   const [rows] = await pool.query(ORDER_CHUNK_QUERY_AFTER_CURSOR, [
     from,
     to,
+    COMPLETE_ORDER_STATUS,
     lastOrderDate,
     lastOrderDate,
     lastOrderId,

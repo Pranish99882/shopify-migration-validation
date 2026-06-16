@@ -28,17 +28,21 @@ export function createOrderIdLog(filePath, { truncate = false } = {}) {
   };
 }
 
-export async function openOutputLogs({ missingPath, truncate = false }) {
+export async function openOutputLogs({ missingPath, foundPath, truncate = false }) {
   await mkdir(dirname(missingPath), { recursive: true });
 
   const missingLog = createOrderIdLog(missingPath);
+  const foundLog = createOrderIdLog(foundPath);
 
   if (truncate) {
     await missingLog.init();
+    await foundLog.init();
   }
 
   return {
     missingPath,
+    foundPath,
     missingLog,
+    foundLog,
   };
 }

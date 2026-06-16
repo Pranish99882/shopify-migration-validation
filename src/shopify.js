@@ -11,13 +11,25 @@ query FindOrdersByName($query: String!, $first: Int!) {
 `;
 
 const DEFAULT_BATCH_SIZE = 50;
-const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_CHECKPOINT_EVERY = 5;
+const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_RETRY_BASE_MS = 1000;
+
+const RETRYABLE_NETWORK_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_HEADERS_TIMEOUT',
+]);
 
 function getShopifyConfig() {
   const shop = process.env.SHOPIFY_SHOP;
   const token = process.env.SHOPIFY_ACCESS_TOKEN;
-  const apiVersion = process.env.SHOPIFY_API_VERSION || '2024-01';
+  const apiVersion = process.env.SHOPIFY_API_VERSION || '2024-04';
 
   if (!shop || !token) {
     throw new Error('SHOPIFY_SHOP and SHOPIFY_ACCESS_TOKEN must be set in .env');
@@ -43,8 +55,27 @@ function chunk(items, size) {
   return batches;
 }
 
+// DB stores numeric IDs (e.g. 4336915); Shopify may use an M prefix (e.g. M4336915).
+// Strip a leading M so both formats compare as the same order.
+function normalizeOrderId(orderId) {
+  const value = String(orderId).trim();
+
+  if (/^M/i.test(value)) {
+    return value.slice(1);
+  }
+
+  return value;
+}
+
+function getShopifyOrderNameVariants(orderId) {
+  const normalized = normalizeOrderId(orderId);
+  return [...new Set([normalized, `M${normalized}`])];
+}
+
 function buildShopifyOrderSearchQuery(orderId) {
-  return `name:'${orderId}'`;
+  return getShopifyOrderNameVariants(orderId)
+    .map((name) => `name:'${name}'`)
+    .join(' OR ');
 }
 
 function buildBatchSearchQuery(orderIds) {
@@ -52,10 +83,69 @@ function buildBatchSearchQuery(orderIds) {
 }
 
 function shopifyNameToOrderId(name) {
-  return String(name);
+  return normalizeOrderId(name);
 }
 
-async function shopifyGraphql(query, variables) {
+function formatError(error) {
+  const cause = error?.cause;
+  if (cause?.code || cause?.message) {
+    const causeCode = cause.code ? `${cause.code}` : 'cause';
+    const causeMessage = cause.message ?? String(cause);
+    return `${error.message} (${causeCode}: ${causeMessage})`;
+  }
+
+  return error.message;
+}
+
+function isRetryableShopifyError(error) {
+  const code = error?.cause?.code ?? error?.code;
+  if (code && RETRYABLE_NETWORK_CODES.has(code)) {
+    return true;
+  }
+
+  const message = error?.message ?? '';
+  if (message === 'fetch failed') {
+    return true;
+  }
+
+  const httpMatch = message.match(/Shopify HTTP (\d+)/);
+  if (httpMatch) {
+    const status = Number(httpMatch[1]);
+    return status === 429 || status === 502 || status === 503 || status === 504;
+  }
+
+  if (message.includes('Throttled') || message.includes('THROTTLED')) {
+    return true;
+  }
+
+  return false;
+}
+
+async function withRetry(fn, { maxRetries, baseDelayMs, label }) {
+  let lastError;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+
+      if (attempt === maxRetries || !isRetryableShopifyError(error)) {
+        throw error;
+      }
+
+      const delayMs = baseDelayMs * (2 ** attempt);
+      console.warn(
+        `  ${label} failed (${formatError(error)}), retrying in ${delayMs}ms (${attempt + 1}/${maxRetries})...`,
+      );
+      await sleep(delayMs);
+    }
+  }
+
+  throw lastError;
+}
+
+async function shopifyGraphqlOnce(query, variables) {
   const { endpoint, token } = getShopifyConfig();
 
   const response = await fetch(endpoint, {
@@ -78,6 +168,17 @@ async function shopifyGraphql(query, variables) {
   }
 
   return payload;
+}
+
+async function shopifyGraphql(query, variables) {
+  const maxRetries = Number(process.env.SHOPIFY_MAX_RETRIES ?? DEFAULT_MAX_RETRIES);
+  const baseDelayMs = Number(process.env.SHOPIFY_RETRY_BASE_MS ?? DEFAULT_RETRY_BASE_MS);
+
+  return withRetry(() => shopifyGraphqlOnce(query, variables), {
+    maxRetries,
+    baseDelayMs,
+    label: 'Shopify request',
+  });
 }
 
 async function throttleIfNeeded(payload) {
@@ -104,23 +205,8 @@ async function findShopifyOrdersBatch(orderIds) {
   return payload.data?.orders?.edges?.map((edge) => edge.node) ?? [];
 }
 
-async function runPool(items, concurrency, worker) {
-  let nextIndex = 0;
-
-  async function runner() {
-    while (nextIndex < items.length) {
-      const current = nextIndex;
-      nextIndex += 1;
-      await worker(items[current], current);
-    }
-  }
-
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, runner));
-}
-
 export async function checkOrdersInShopify(orders, options = {}) {
   const batchSize = Number(options.batchSize ?? process.env.SHOPIFY_BATCH_SIZE ?? DEFAULT_BATCH_SIZE);
-  const concurrency = Number(options.concurrency ?? process.env.SHOPIFY_CONCURRENCY ?? DEFAULT_CONCURRENCY);
   const checkpointEvery = Number(
     options.checkpointEvery ?? process.env.CHECKPOINT_EVERY_BATCHES ?? DEFAULT_CHECKPOINT_EVERY,
   );
@@ -132,10 +218,11 @@ export async function checkOrdersInShopify(orders, options = {}) {
   const onBatchComplete = options.onBatchComplete;
 
   console.log(
-    `Checking ${orders.length} orders: ${batches.length} API call(s), ${batchSize} IDs/call, concurrency ${concurrency}.`,
+    `Checking ${orders.length} orders: ${batches.length} API call(s), ${batchSize} IDs/call.`,
   );
 
-  await runPool(batches, concurrency, async (batch, batchIndex) => {
+  for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+    const batch = batches[batchIndex];
     const batchFoundIds = [];
     const batchMissingIds = [];
     const batchOrderIds = batch.map((order) => String(order.orderId));
@@ -149,12 +236,12 @@ export async function checkOrdersInShopify(orders, options = {}) {
       );
 
       for (const order of batch) {
-        const orderIdKey = String(order.orderId);
+        const orderIdKey = normalizeOrderId(order.orderId);
 
         if (foundOrderIds.has(orderIdKey)) {
-          // order exists in Shopify; no output needed
+          batchFoundIds.push(String(order.orderId));
         } else {
-          batchMissingIds.push(orderIdKey);
+          batchMissingIds.push(String(order.orderId));
           missing.push({ dbOrder: order });
         }
       }
@@ -164,10 +251,11 @@ export async function checkOrdersInShopify(orders, options = {}) {
       for (const order of batch) {
         errors.push({ dbOrder: order, error: error.message });
       }
-      console.error(`  Batch ${batchIndex + 1} failed: ${error.message}`);
+      console.error(`  Batch ${batchIndex + 1} failed: ${formatError(error)}`);
     }
 
     if (options.outputLog) {
+      await options.outputLog.foundLog.append(batchFoundIds);
       await options.outputLog.missingLog.append(batchMissingIds);
     }
 
@@ -184,7 +272,7 @@ export async function checkOrdersInShopify(orders, options = {}) {
     if ((batchIndex + 1) % 10 === 0 || batchIndex === batches.length - 1) {
       console.log(`  Progress: ${batchIndex + 1}/${batches.length} batches`);
     }
-  });
+  }
 
   return { foundCount: orders.length - missing.length - errors.length, missing, errors };
 }
